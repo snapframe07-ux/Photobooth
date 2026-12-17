@@ -5,8 +5,11 @@
 
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const env = (typeof import.meta !== 'undefined' && import.meta.env) ? import.meta.env : {};
+const supabaseUrl = env.VITE_SUPABASE_URL || '';
+const supabaseAnonKey = env.VITE_SUPABASE_ANON_KEY || '';
+
+const ALLOWED_TEMPLATE_FOLDERS = new Set(['frames', 'template-frames', 'template-covers']);
 
 export const isSupabaseConfigured = Boolean(
   supabaseUrl &&
@@ -33,15 +36,20 @@ function handleSupabaseError(error, defaultMsg) {
 }
 
 export class SupabaseService {
+  constructor(client = supabase, configured = isSupabaseConfigured) {
+    this.client = client;
+    this.configured = configured;
+  }
+
   /**
    * --- Authentication Methods ---
    */
   async signUp(email, password) {
-    if (!isSupabaseConfigured) {
+    if (!this.configured) {
       throw new Error('กรุณาตั้งค่า VITE_SUPABASE_URL และ VITE_SUPABASE_ANON_KEY ใน .env ก่อนใช้งาน');
     }
 
-    const { data, error } = await supabase.auth.signUp({
+    const { data, error } = await this.client.auth.signUp({
       email,
       password
     });
@@ -51,7 +59,7 @@ export class SupabaseService {
     // Sync profile to public.users table
     if (data.user) {
       try {
-        await supabase.from('users').upsert({
+        await this.client.from('users').upsert({
           user_id: data.user.id,
           email: data.user.email,
           created_at: new Date().toISOString()
@@ -63,11 +71,11 @@ export class SupabaseService {
   }
 
   async signIn(email, password) {
-    if (!isSupabaseConfigured) {
+    if (!this.configured) {
       throw new Error('กรุณาตั้งค่า VITE_SUPABASE_URL และ VITE_SUPABASE_ANON_KEY ใน .env ก่อนใช้งาน');
     }
 
-    const { data, error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await this.client.auth.signInWithPassword({
       email,
       password
     });
@@ -76,7 +84,7 @@ export class SupabaseService {
 
     if (data.user) {
       try {
-        await supabase.from('users').upsert({
+        await this.client.from('users').upsert({
           user_id: data.user.id,
           email: data.user.email
         }, { onConflict: 'user_id' });
@@ -87,15 +95,15 @@ export class SupabaseService {
   }
 
   async signOut() {
-    if (!isSupabaseConfigured) return;
-    const { error } = await supabase.auth.signOut();
+    if (!this.configured) return;
+    const { error } = await this.client.auth.signOut();
     if (error) throw new Error(error.message);
   }
 
   async getCurrentUser() {
-    if (!isSupabaseConfigured) return null;
+    if (!this.configured) return null;
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      const { data: { user } } = await this.client.auth.getUser();
       return user;
     } catch (_) {
       return null;
@@ -103,9 +111,9 @@ export class SupabaseService {
   }
 
   onAuthStateChange(callback) {
-    if (!isSupabaseConfigured) return { unsubscribe: () => {} };
+    if (!this.configured) return { unsubscribe: () => {} };
     try {
-      const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      const { data: { subscription } } = this.client.auth.onAuthStateChange((event, session) => {
         callback(session?.user || null, event);
       });
       return subscription;
@@ -122,7 +130,7 @@ export class SupabaseService {
   async ensureUserRecord(user) {
     if (!user) return;
     try {
-      const { error } = await supabase
+      const { error } = await this.client
         .from('users')
         .upsert(
           { user_id: user.id, email: user.email, created_at: new Date().toISOString() },
@@ -172,7 +180,7 @@ export class SupabaseService {
       })
     };
 
-    const { data, error } = await supabase
+    const { data, error } = await this.client
       .from('templates')
       .insert({
         user_id: user.id,
@@ -195,7 +203,7 @@ export class SupabaseService {
     const user = await this.getCurrentUser();
     if (!user) return [];
 
-    const { data, error } = await supabase
+    const { data, error } = await this.client
       .from('templates')
       .select('*')
       .eq('user_id', user.id)
@@ -208,9 +216,9 @@ export class SupabaseService {
   }
 
   async getSharedTemplates() {
-    if (!isSupabaseConfigured) return [];
+    if (!this.configured) return [];
 
-    const { data, error } = await supabase
+    const { data, error } = await this.client
       .from('templates')
       .select('*')
       .eq('is_shared', true)
@@ -222,12 +230,49 @@ export class SupabaseService {
     return data || [];
   }
 
+  async updateTemplate(templateId, updates = {}) {
+    const user = await this.getCurrentUser();
+    if (!user) throw new Error('กรุณาเข้าสู่ระบบก่อน');
+    if (!templateId) throw new Error('ไม่พบรหัสเทมเพลต');
+
+    const payload = {};
+    if (typeof updates.name === 'string') {
+      const trimmed = updates.name.trim();
+      if (!trimmed) throw new Error('กรุณาระบุชื่อเทมเพลต');
+      payload.name = trimmed;
+    }
+    if (typeof updates.isShared === 'boolean') {
+      payload.is_shared = updates.isShared;
+    }
+    if (Object.keys(payload).length === 0) {
+      throw new Error('ไม่มีข้อมูลที่ต้องการแก้ไข');
+    }
+
+    const { data, error } = await this.client
+      .from('templates')
+      .update(payload)
+      .eq('template_id', templateId)
+      .eq('user_id', user.id)
+      .select();
+
+    if (error) {
+      throw handleSupabaseError(error, 'ไม่สามารถแก้ไขเทมเพลตได้');
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      throw new Error('ไม่พบเทมเพลตหรือคุณไม่มีสิทธิ์แก้ไขเทมเพลตนี้');
+    }
+    return data[0];
+  }
+
   async uploadTemplateImage(blob, folder = 'template-frames') {
     const user = await this.getCurrentUser();
     if (!user || !blob) return null;
+    if (!ALLOWED_TEMPLATE_FOLDERS.has(folder)) {
+      throw new Error('โฟลเดอร์ปลายทางไม่ถูกต้อง');
+    }
 
     const filePath = `${folder}/${user.id}/${Date.now()}_${Math.random().toString(36).substring(2, 6)}.png`;
-    const { error: uploadError } = await supabase
+    const { error: uploadError } = await this.client
       .storage
       .from('frames')
       .upload(filePath, blob, {
@@ -240,7 +285,7 @@ export class SupabaseService {
       throw handleSupabaseError(uploadError, 'อัปโหลดรูปภาพเทมเพลตขัดข้อง');
     }
 
-    const { data: { publicUrl } } = supabase
+    const { data: { publicUrl } } = this.client
       .storage
       .from('frames')
       .getPublicUrl(filePath);
@@ -251,16 +296,26 @@ export class SupabaseService {
   async deleteTemplate(templateId) {
     const user = await this.getCurrentUser();
     if (!user) throw new Error('กรุณาเข้าสู่ระบบก่อน');
+    if (!templateId) throw new Error('ไม่พบรหัสเทมเพลต');
 
-    const { error } = await supabase
+    const { data: deletedRows, error } = await this.client
       .from('templates')
       .delete()
       .eq('template_id', templateId)
-      .eq('user_id', user.id);
+      .eq('user_id', user.id)
+      .select('template_id, cover_image_url, design_data');
 
     if (error) {
       throw handleSupabaseError(error, 'ไม่สามารถลบเทมเพลตได้');
     }
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      throw new Error('ไม่พบเทมเพลตหรือคุณไม่มีสิทธิ์ลบเทมเพลตนี้');
+    }
+
+    const deleted = deletedRows[0];
+    await removeStorageObject(this.client, 'frames', deleted?.cover_image_url);
+    const frameSrc = deleted?.design_data?.capture?.frame?.src;
+    await removeStorageObject(this.client, 'frames', frameSrc);
   }
 
   /**
@@ -275,7 +330,7 @@ export class SupabaseService {
     const fileExt = file.type?.split('/')[1] || file.name?.split('.').pop() || 'png';
     const filePath = `stickers/${user.id}/${Date.now()}_${Math.random().toString(36).substring(2, 6)}.${fileExt}`;
 
-    const { error: uploadError } = await supabase
+    const { error: uploadError } = await this.client
       .storage
       .from('stickers')
       .upload(filePath, file, {
@@ -288,12 +343,12 @@ export class SupabaseService {
       throw handleSupabaseError(uploadError, 'อัปโหลดไฟล์สติกเกอร์ขัดข้อง');
     }
 
-    const { data: { publicUrl } } = supabase
+    const { data: { publicUrl } } = this.client
       .storage
       .from('stickers')
       .getPublicUrl(filePath);
 
-    const { data, error: dbError } = await supabase
+    const { data, error: dbError } = await this.client
       .from('stickers')
       .insert({
         user_id: user.id,
@@ -312,9 +367,9 @@ export class SupabaseService {
   }
 
   async getStickers() {
-    if (!isSupabaseConfigured) return [];
+    if (!this.configured) return [];
 
-    const { data, error } = await supabase
+    const { data, error } = await this.client
       .from('stickers')
       .select('*')
       .order('created_at', { ascending: false });
@@ -325,29 +380,26 @@ export class SupabaseService {
     return data || [];
   }
 
-
   async deleteSticker(stickerId) {
     const user = await this.getCurrentUser();
     if (!user) throw new Error('กรุณาเข้าสู่ระบบก่อน');
+    if (!stickerId) throw new Error('ไม่พบรหัสสติกเกอร์');
 
-    const { data: row } = await supabase
-      .from('stickers')
-      .select('image_url')
-      .eq('sticker_id', stickerId)
-      .eq('user_id', user.id)
-      .maybeSingle();
-
-    const { error } = await supabase
+    const { data: deletedRows, error } = await this.client
       .from('stickers')
       .delete()
       .eq('sticker_id', stickerId)
-      .eq('user_id', user.id);
+      .eq('user_id', user.id)
+      .select('sticker_id, image_url');
 
     if (error) {
       throw handleSupabaseError(error, 'ไม่สามารถลบสติกเกอร์ได้');
     }
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      throw new Error('ไม่พบสติกเกอร์หรือคุณไม่มีสิทธิ์ลบสติกเกอร์นี้');
+    }
 
-    await removeStorageObject('stickers', row && row.image_url);
+    await removeStorageObject(this.client, 'stickers', deletedRows[0]?.image_url);
   }
 }
 
@@ -355,7 +407,7 @@ export class SupabaseService {
  * ลบไฟล์ใน storage จาก public URL — ถ้าไม่มี policy DELETE ก็แค่ข้ามไป
  * (แถวใน DB ถูกลบไปแล้ว ไฟล์ที่เหลือเป็นแค่ขยะ ไม่ควรทำให้ UI ค้าง)
  */
-async function removeStorageObject(bucket, publicUrl) {
+async function removeStorageObject(client, bucket, publicUrl) {
   if (!publicUrl || typeof publicUrl !== 'string') return;
   const marker = `/storage/v1/object/public/${bucket}/`;
   const at = publicUrl.indexOf(marker);
@@ -363,7 +415,7 @@ async function removeStorageObject(bucket, publicUrl) {
 
   const path = decodeURIComponent(publicUrl.slice(at + marker.length));
   try {
-    await supabase.storage.from(bucket).remove([path]);
+    await client.storage.from(bucket).remove([path]);
   } catch (err) {
     console.warn(`ลบไฟล์ใน bucket ${bucket} ไม่สำเร็จ:`, err.message);
   }

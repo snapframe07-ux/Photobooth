@@ -2145,7 +2145,7 @@ async function loadTemplateGallery() {
         }
       });
 
-      if (templateCategory === 'my') {
+      if (templateCategory === 'my' && currentUser && t.user_id === currentUser.id) {
         const btnDel = document.createElement('button');
         btnDel.type = 'button';
         btnDel.className = 'btn-icon btn-del-tpl';
@@ -2156,9 +2156,13 @@ async function loadTemplateGallery() {
         btnDel.addEventListener('click', async (e) => {
           e.stopPropagation();
           if (await showConfirmDialog(`คุณต้องการลบเทมเพลต "${t.name}" หรือไม่?`, { confirmText: 'ลบเทมเพลต', danger: true })) {
-            await supabaseService.deleteTemplate(t.template_id);
-            showToast('ลบเทมเพลตเรียบร้อยแล้ว');
-            loadTemplateGallery();
+            try {
+              await supabaseService.deleteTemplate(t.template_id);
+              showToast('ลบเทมเพลตเรียบร้อยแล้ว');
+              loadTemplateGallery();
+            } catch (delErr) {
+              showError(delErr.message);
+            }
           }
         });
       }

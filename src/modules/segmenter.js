@@ -42,15 +42,28 @@ export async function initSegmenter(onProgress = () => {}) {
 
       onProgress({ status: 'model_loading', progress: 50, message: 'กำลังโหลดโมเดลปัญญาประดิษฐ์ AI...' });
 
-      imageSegmenterInstance = await ImageSegmenter.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: MODEL_ASSET_PATH,
-          delegate: 'GPU'
-        },
-        runningMode: 'IMAGE',
-        outputCategoryMask: true,
-        outputConfidenceMasks: false
-      });
+      try {
+        imageSegmenterInstance = await ImageSegmenter.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: MODEL_ASSET_PATH,
+            delegate: 'GPU'
+          },
+          runningMode: 'IMAGE',
+          outputCategoryMask: true,
+          outputConfidenceMasks: false
+        });
+      } catch (gpuError) {
+        console.warn('MediaPipe GPU delegate unavailable, falling back to CPU:', gpuError.message);
+        imageSegmenterInstance = await ImageSegmenter.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: MODEL_ASSET_PATH,
+            delegate: 'CPU'
+          },
+          runningMode: 'IMAGE',
+          outputCategoryMask: true,
+          outputConfidenceMasks: false
+        });
+      }
 
       onProgress({ status: 'ready', progress: 100, message: 'เตรียมระบบตัดพื้นหลังเรียบร้อย' });
       isInitializing = false;
@@ -211,17 +224,100 @@ function runImglyInWorker(blob, onProgress) {
   });
 }
 
-export async function removeBackgroundAI(imageFile, options = {}) {
+export async function removeBackgroundWithImgly(imageFile, options = {}) {
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const maxSide = options.maxSide || 1024;
+  onProgress({ status: 'onnx_loading', progress: 25, message: 'กำลังประมวลผล AI ตัดพื้นหลัง (IMG.LY ONNX Engine)...' });
+  const prepared = await downscaleImageBlob(imageFile, maxSide);
+  const resultBlob = await runImglyInWorker(prepared, onProgress);
+  onProgress({ status: 'complete', progress: 100, message: 'ตัดพื้นหลังด้วย IMG.LY สำเร็จ' });
+  return resultBlob;
+}
 
+export async function removeBackgroundColorBased(imageFile, options = {}) {
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const imageElement = await loadImageFromBlob(imageFile);
+  const width = imageElement.naturalWidth || imageElement.width || 500;
+  const height = imageElement.naturalHeight || imageElement.height || 500;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(imageElement, 0, 0, width, height);
+  const imageData = ctx.getImageData(0, 0, width, height);
+
+  onProgress({ status: 'processing', progress: 60, message: 'กำลังประมวลผลตัดพื้นหลังด้วยวิธีตามสี (Color-based)...' });
+  removeSolidBackground(canvas, ctx, imageData, options);
+  onProgress({ status: 'complete', progress: 100, message: 'ตัดพื้นหลังด้วยวิธีตามสีเสร็จสิ้น' });
+
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob || imageFile), 'image/png');
+  });
+}
+
+export async function removeBackgroundMediaPipe(imageFile, options = {}) {
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const imageElement = await loadImageFromBlob(imageFile);
+  const width = imageElement.naturalWidth || imageElement.width || 500;
+  const height = imageElement.naturalHeight || imageElement.height || 500;
+
+  if (!imageSegmenterInstance) {
+    await initSegmenter(onProgress);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(imageElement, 0, 0, width, height);
+  const imageData = ctx.getImageData(0, 0, width, height);
+
+  onProgress({ status: 'processing', progress: 70, message: 'กำลังประมวลผลตัดพื้นหลังด้วย MediaPipe...' });
+  const result = imageSegmenterInstance.segment(imageElement);
   try {
-    onProgress({ status: 'onnx_loading', progress: 25, message: 'กำลังประมวลผล AI ตัดวัตถุ/น้องแมว (ONNX Engine)...' });
-    const prepared = await downscaleImageBlob(imageFile, 1024);
-    const resultBlob = await runImglyInWorker(prepared, onProgress);
+    if (result && result.categoryMask) {
+      const pixels = imageData.data;
+      const maskData = result.categoryMask.getAsUint8Array();
+      const total = Math.min(maskData.length, width * height);
+      // Detect MediaPipe selfie_segmenter label polarity (in float16 selfie_segmenter,
+      // 0 = person & 255 = background OR 0 = background & >0 = person depending on model metadata).
+      // Sample extreme top corners to identify the background class label safely unless overridden.
+      let bgLabel = typeof options.backgroundLabel === 'number' ? options.backgroundLabel : 0;
+      if (typeof options.backgroundLabel !== 'number' && total === width * height) {
+        let zeroCorner = 0;
+        let nonZeroCorner = 0;
+        const cornerSize = Math.min(16, Math.floor(Math.min(width, height) / 10));
+        for (let y = 0; y < cornerSize; y++) {
+          for (let x = 0; x < cornerSize; x++) {
+            const tl = maskData[y * width + x];
+            const tr = maskData[y * width + (width - 1 - x)];
+            if (tl === 0) zeroCorner++; else nonZeroCorner++;
+            if (tr === 0) zeroCorner++; else nonZeroCorner++;
+          }
+        }
+        bgLabel = zeroCorner >= nonZeroCorner ? 0 : 1;
+      }
 
-    onProgress({ status: 'complete', progress: 100, message: 'ตัดพื้นหลังวัตถุ/น้องแมวด้วย AI สำเร็จเป็น Transparent PNG!' });
-    return resultBlob;
+      for (let i = 0; i < total; i++) {
+        const isBg = bgLabel === 0 ? maskData[i] === 0 : maskData[i] !== 0;
+        if (isBg) pixels[i * 4 + 3] = 0;
+      }
+      ctx.putImageData(imageData, 0, 0);
+    }
+  } finally {
+    if (result && typeof result.close === 'function') result.close();
+  }
 
+  onProgress({ status: 'complete', progress: 100, message: 'ตัดพื้นหลังด้วย MediaPipe เสร็จสิ้น' });
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob || imageFile), 'image/png');
+  });
+}
+
+export async function removeBackgroundAI(imageFile, options = {}) {
+  try {
+    return await removeBackgroundWithImgly(imageFile, options);
   } catch (error) {
     console.warn('AI Neural Net object removal fallback to Color/MediaPipe Segmenter:', error);
     return await removeBackgroundHybrid(imageFile, options);
@@ -302,6 +398,15 @@ async function removeBackgroundHybrid(imageFile, options = {}) {
  * Main Entry Point for Background Removal
  */
 export async function removeBackground(imageFile, options = {}) {
+  if (options.mode === 'imgly') {
+    return await removeBackgroundWithImgly(imageFile, options);
+  }
+  if (options.mode === 'color_based') {
+    return await removeBackgroundColorBased(imageFile, options);
+  }
+  if (options.mode === 'mediapipe') {
+    return await removeBackgroundMediaPipe(imageFile, options);
+  }
   if (options.mode === 'color_key') {
     return await removeBackgroundHybrid(imageFile, options);
   }
